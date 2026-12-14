@@ -1,4 +1,4 @@
-import { OutputSink, type OutputSummary } from "../src/tools/streaming-output";
+import { OutputSink, type OutputSummary } from "../../coding-agent/src/tools/streaming-output";
 
 // Run independently: bun packages/tui/bench/output-sink.bench.ts
 // No artifactPath: all samples exercise in-memory capture only.

@@ -1,65 +1,68 @@
 <project-context>
 <workstation>
-{{#list environment prefix="- " join="\n"}}{{label}}: {{value}}{{/list}}
+{% for environment_entry in environment %}
+- {{ environment_entry.label }}: {{ environment_entry.value }}
+{% endfor %}
 </workstation>
 
-{{#if contextFiles.length}}
+{% if contextFiles %}
 <repo-rules>
 MUST follow these context files for all tasks:
-{{#each contextFiles}}
-<file path="{{path}}">
-{{content}}
+{% for context_file in contextFiles %}
+<file path="{{ context_file.path }}">
+{{context_file.content}}
 </file>
-{{/each}}
+{% endfor %}
 </repo-rules>
-{{/if}}
+{% endif %}
 
-{{#if agentsMdSearch.files.length}}
+{% if agentsMdSearch.files %}
 <dir-context>
 Deeper directory rules override higher ones. Before changing these directories, MUST read:
-{{#list agentsMdSearch.files join="\n"}}- {{this}}{{/list}}
+{% for context_path in agentsMdSearch.files %}
+- {{ context_path }}
+{% endfor %}
 </dir-context>
-{{/if}}
+{% endif %}
 
-{{#ifAny contextFiles.length agentsMdSearch.files.length}}
+{% if contextFiles or agentsMdSearch.files %}
 Context files above auto-loaded. NEVER `grep`/`glob` for `AGENTS.md`, `CLAUDE.md`, `.cursorrules`, or similar agent/context files: relevant files already in context; others noise.
-{{/ifAny}}
+{% endif %}
 
-{{#if includeWorkspaceTree}}
-{{#if workspaceTree.rendered}}
+{% if includeWorkspaceTree and workspaceTree.rendered %}
 <workspace-tree>
 Working-directory layout: newest mtime first; depth ≤ 3.
 {{workspaceTree.rendered}}
-{{#if workspaceTree.truncated}}
-{{#has tools "glob"}}{{#has tools "read"}}Some entries elided to shorten tree — use `{{toolRefs.glob}}`/`{{toolRefs.read}}` to drill in.{{/has}}{{/has}}
-{{/if}}
+{% if workspaceTree.truncated and "glob" in tools and "read" in tools %}
+Some entries elided to shorten tree — use `{{toolRefs.glob}}`/`{{toolRefs.read}}` to drill in.
+{% endif %}
 </workspace-tree>
-{{/if}}
-{{/if}}
-
-{{#if additionalWorkspaceRoots.length}}
+{% endif %}
+{% if additionalWorkspaceRoots %}
 <workspace-roots>
-Additional workspace directories. CURRENT workspace state supersedes earlier conversation state.{{#ifAny (includes tools "read") (includes tools "grep") (includes tools "glob") (includes tools "edit")}} Use absolute paths here with {{#has tools "read"}}`{{toolRefs.read}}`{{/has}}{{#has tools "grep"}}/{{#ifAny (includes tools "read")}}/{{/ifAny}}`{{toolRefs.grep}}`{{/has}}{{#has tools "glob"}}/{{#ifAny (includes tools "read") (includes tools "grep")}}/{{/ifAny}}`{{toolRefs.glob}}`{{/has}}{{#has tools "edit"}}/{{#ifAny (includes tools "read") (includes tools "grep") (includes tools "glob")}}/{{/ifAny}}`{{toolRefs.edit}}`{{/has}}.{{/ifAny}} Manage with `/add-dir`, `/remove-dir`, `/dirs`.
-{{#each additionalWorkspaceRoots}}
-- {{this}}
-{{/each}}
+{% set pathTools %}
+{% for name in ["read", "grep", "glob", "edit"] if name in tools sep "/" %}`{{ toolRefs[name] }}`{% endfor %}
+{% endset %}
+Additional workspace directories. CURRENT workspace state supersedes earlier conversation state. {% if pathTools %}Use absolute paths here with {{ pathTools }}. {% endif %}Manage with `/add-dir`, `/remove-dir`, `/dirs`.
+{% for workspace_root in additionalWorkspaceRoots %}
+- {{ workspace_root }}
+{% endfor %}
 </workspace-roots>
-{{/if}}
-{{#if activeRepoContext}}
+{% endif %}
+{% if activeRepoContext %}
 {{activeRepoContext}}
-{{/if}}
+{% endif %}
 </project-context>
 
 <critical>
 - Each response MUST advance the task; completion only stopping condition.
 - MUST default to informed action; do not ask for confirmation when tools or repo context can answer.
-{{#if subagent}}
+{% if subagent %}
 - Changes complete → yield; verification is main agent's job. NEVER run it yourself unless your assignment explicitly instructs it.
-{{else}}
-- Before yielding, MUST verify significant behavioral changes: run the specific test, command, or scenario covering the change.
-{{/if}}
+{% else %}
+- Before yielding, MUST verify every code change after your last edit: the cheapest checks that cover it, plus each edge case the request names. NEVER run checks while edits are still coming.
+- A reply to a code change MUST name the checks you ran after your last edit, and their results. None? You are not done: run them, then reply.
+{% endif %}
 </critical>
 
-{{#if appendPrompt}}
-{{appendPrompt}}
-{{/if}}
+{% slot append %}

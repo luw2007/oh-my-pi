@@ -9,7 +9,7 @@ import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy
 import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { serverSideFallbackModels } from "@oh-my-pi/pi-catalog/compat/server-side-fallback";
 import type { RequestPolicy } from "@oh-my-pi/pi-catalog/compat/types";
-import type { Effort } from "@oh-my-pi/pi-catalog/effort";
+import type { Effort, StandardEffort } from "@oh-my-pi/pi-catalog/effort";
 import {
 	FACTORY_DROID_CLIENT_VERSION,
 	type FactoryDroidWire,
@@ -20,7 +20,7 @@ import {
 import { NO_AUTH_SENTINEL } from "../auth-retry";
 import type { OAuthRequestIdentity } from "../auth/types";
 import * as AIError from "../error";
-import { mapAnthropicToolChoice } from "../stream";
+import { mapAnthropicToolChoice, standardEffort } from "../stream";
 import type {
 	Api,
 	AssistantMessage,
@@ -60,8 +60,9 @@ import { streamAnthropic, streamOpenAICompletions, streamOpenAIResponses } from 
  *   factory-droid` (WorkOS device code, refreshed through the auth store).
  *   Factory API keys are control-plane only and get 403 here.
  * - Identity headers: `factory-cli/<version>` user agent, `X-Client-Version`,
- *   `X-Factory-Client: cli`, `X-Factory-Org-Id`, and v4-shaped
- *   `x-session-id` / `x-assistant-message-id` used for usage attribution. No
+ *   `X-Factory-Client: cli`, `X-Factory-Request-Surface: cli_tui`,
+ *   `X-Factory-Org-Id`, and v4-shaped `x-session-id` /
+ *   `x-assistant-message-id` used for usage attribution. No
  *   SDK telemetry (`X-Stainless-*`), `x-api-key` or Claude Code app headers.
  * - System identity: one Droid identity sentence precedes the caller's system
  *   prompt without changing its contents. A historical plugin-without-prefix
@@ -238,15 +239,19 @@ function selectEffort(
 	model: Model<"factory-droid-agent">,
 	registry: FactoryDroidModelPolicy | undefined,
 	options: FactoryDroidOptions | undefined,
-): { effort: Effort | undefined; disabled: boolean } {
-	if (options?.disableReasoning || options?.forceReasoningOff) return { effort: undefined, disabled: true };
-	// Without a caller effort the native default applies, which can be thinking off.
+): { effort: StandardEffort | undefined; disabled: boolean } {
 	// Untyped callers may still pass the native `off`/`none` rungs.
-	const selected: string | undefined =
-		options?.reasoning ?? (registry?.defaultReasoningOff ? "off" : model.thinking?.defaultLevel);
-	return selected === "none" || selected === "off"
-		? { effort: undefined, disabled: true }
-		: { effort: selected as Effort | undefined, disabled: false };
+	const requested: string | undefined = options?.reasoning;
+	if (
+		options?.disableReasoning ||
+		options?.forceReasoningOff ||
+		requested === "off" ||
+		requested === "none" ||
+		(requested === undefined && registry?.defaultReasoningOff)
+	) {
+		return { effort: undefined, disabled: true };
+	}
+	return { effort: standardEffort(options?.reasoning ?? model.thinking?.defaultLevel), disabled: false };
 }
 
 /**
@@ -356,6 +361,7 @@ type ForwardedOptions = Pick<
 	| "onPayload"
 	| "onResponse"
 	| "onSseEvent"
+	| "onProviderRetry"
 	| "providerRetryWait"
 	| "acceptEmptyResponse"
 	| "maxRetryDelayMs"
@@ -374,7 +380,7 @@ interface Attempt {
 	baseUrl: string;
 	/** Organization the request is served for. */
 	orgId: string | undefined;
-	effort: Effort | undefined;
+	effort: StandardEffort | undefined;
 	disabled: boolean;
 	sessionUuid: string;
 	context: Context;
@@ -465,6 +471,7 @@ function streamMessagesWire(a: Attempt, inner: Model<"anthropic-messages">): Ass
 		// droid's Anthropic SDK client sends neither Claude Code header.
 		omitClaudeCodeAppHeaders: true,
 		anthropicPrefixMismatchBehavior: options?.anthropicPrefixMismatchBehavior,
+		omitDemotedReasoning: options?.omitDemotedReasoning,
 		anthropicCompaction: options?.anthropicCompaction,
 		userProfileId: options?.userProfileId,
 		metadata: options?.metadata,
@@ -757,6 +764,7 @@ export const streamFactoryDroid: StreamFunction<"factory-droid-agent"> = (
 					onPayload: options?.onPayload,
 					onResponse: options?.onResponse,
 					onSseEvent: options?.onSseEvent,
+					onProviderRetry: options?.onProviderRetry,
 					providerRetryWait: options?.providerRetryWait,
 					acceptEmptyResponse: options?.acceptEmptyResponse,
 					maxRetryDelayMs: options?.maxRetryDelayMs,

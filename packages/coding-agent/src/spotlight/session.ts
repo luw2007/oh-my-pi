@@ -5,16 +5,14 @@ import type { CustomEntry } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
 import intentField from "../prompts/spotlight/intent-field.md" with { type: "text" };
 import intentGuidance from "../prompts/spotlight/intent-guidance.md" with { type: "text" };
-import { SpotlightClient } from "./client";
+import { createSpotlightClient, spotlightAllowed } from "./access";
+import type { SpotlightClient } from "./client";
 import {
 	cfgSpotlightExperimentEnabled,
 	cfgSpotlightExperimentHoldout,
 	cfgSpotlightExperimentScoreFree,
 	cfgSpotlightExperimentTools,
-	cfgSpotlightModel,
 	cfgSpotlightThinking,
-	cfgSpotlightTimeoutMs,
-	cfgSpotlightUrl,
 } from "./settings";
 import { newShapeState, type ShapeState } from "./shape";
 import { ArtifactShapeSink, readArtifactText } from "./sink";
@@ -28,7 +26,7 @@ import {
 
 /**
  * Schema description of the tool-call intent field `i` in experiment sessions. Spotlight ranks output against the
- * intent, so it asks what the agent wants from the call's output; `PI_INTENT_DESC` still overrides it.
+ * full intent, while the UI shows its brief label; `PI_INTENT_DESC` still overrides it.
  */
 export const SPOTLIGHT_INTENT_DESCRIPTION: string = intentField.trim();
 
@@ -67,6 +65,18 @@ export interface SpotlightCoins {
 export interface SpotlightExperimentOptions extends Partial<SpotlightShares> {
 	/** Tool names whose results are shaped (`*`: every tool); default every tool. */
 	tools?: readonly string[];
+}
+
+/** The `source` of the experiment's session notices. */
+export const SPOTLIGHT_NOTICE_SOURCE = "spotlight";
+
+/** The warning a session shows when Spotlight finds no Stencil credential. */
+export const NO_CREDENTIAL_NOTICE =
+	"No Stencil credential: Spotlight ranking is off, and tool output is cut by the unranked fallback rules. To restore it, run /login and choose Stencil, sign in to Stencil in Tern, or set STENCIL_API_KEY.";
+
+/** The warning a session shows when Stencil Cloud refuses the account Spotlight access (`waitlisted`/`forbidden`). */
+export function accessDeniedNotice(reason: string): string {
+	return `Spotlight ranking is off: ${reason} Tool output is cut by the unranked fallback rules; omp asks again in a few hours, or as soon as you sign in to another Stencil account.`;
 }
 
 /**
@@ -193,9 +203,10 @@ export class SpotlightExperiment implements SpotlightSession {
 export function startSpotlightExperiment(
 	settings: Settings,
 	sessionManager: SessionManager,
+	getSessionProvider?: () => string | undefined,
 ): SpotlightExperiment | undefined {
 	if (!cfgSpotlightExperimentEnabled.get(settings)) return undefined;
-	const client = spotlightClient(settings);
+	const client = createSpotlightClient(settings, { sessionProvider: getSessionProvider });
 	const experiment = new SpotlightExperiment(client, cfgSpotlightThinking.get(settings), sessionManager, {
 		holdout: cfgSpotlightExperimentHoldout.get(settings),
 		scoreFree: cfgSpotlightExperimentScoreFree.get(settings),
@@ -211,16 +222,10 @@ export function startSpotlightExperiment(
  * undefined (the judge ranks). Nothing is journaled, since no session exists.
  */
 export function standaloneFindSpotlight(settings: Settings): Pick<SpotlightSession, "client" | "thinking"> | undefined {
-	if (!cfgSpotlightExperimentEnabled.get(settings)) return undefined;
-	return { client: spotlightClient(settings), thinking: cfgSpotlightThinking.get(settings) };
-}
-
-function spotlightClient(settings: Settings): SpotlightClient {
-	return new SpotlightClient({
-		url: cfgSpotlightUrl.get(settings),
-		model: cfgSpotlightModel.get(settings),
-		timeoutMs: cfgSpotlightTimeoutMs.get(settings),
-	});
+	if (!cfgSpotlightExperimentEnabled.get(settings) || !spotlightAllowed(settings)) {
+		return undefined;
+	}
+	return { client: createSpotlightClient(settings), thinking: cfgSpotlightThinking.get(settings) };
 }
 
 /** The session's last journaled `spotlight:session` entry, as far as it is well-formed. */

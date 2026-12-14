@@ -1,104 +1,102 @@
-import { beforeAll, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import type { Usage } from "@oh-my-pi/pi-ai";
-import type { Component } from "@oh-my-pi/pi-tui";
-import { TranscriptContainer } from "@oh-my-pi/pi-tui/chrome/transcript-container";
-import { appendUsageRow, demoteLatestUsageRow } from "@oh-my-pi/pi-tui/overlays/usage-row";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { UiNode } from "@oh-my-pi/pi-tui/node";
+import { createTestTerminal, type TestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
+import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
+import { resetSettingsForTest, Settings } from "../../coding-agent/src/config/settings";
+import { demoteLatestUsageRow, presentUsageRow } from "../../coding-agent/src/modes/controllers/event-blocks";
+import type { InteractiveModeContext } from "../../coding-agent/src/modes/types";
+import { createInteractiveModeContext } from "../../coding-agent/test/helpers/interactive-mode-context";
 
-const width = 120;
-const frame = { tick: 0, now: 0 };
 const usageMarker = "retirement-usage-model";
 const usage: Usage = {
-	input: 100,
-	output: 20,
-	cacheRead: 0,
-	cacheWrite: 0,
-	totalTokens: 120,
+	input: 100, output: 20, cacheRead: 0, cacheWrite: 0, totalTokens: 120,
 	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 };
+let ctx: InteractiveModeContext;
+let term: TestTerminal | undefined;
 
-function block(rows: string[], finalized = true): Component & { isTranscriptBlockFinalized(): boolean } {
-	return { render: () => rows, isTranscriptBlockFinalized: () => finalized };
-}
-
-function hiddenTranscript(): TranscriptContainer {
-	const transcript = new TranscriptContainer();
-	transcript.setToolActivityVisible(false);
-	appendUsageRow(transcript, { activity: "2 reads", usage, model: usageMarker });
-	return transcript;
-}
-
-function viewport(transcript: TranscriptContainer, capacity: number): readonly string[] {
-	transcript.beginFrame(frame);
-	return transcript.renderViewport(width, capacity, frame);
-}
-
-beforeAll(async () => {
-	await initTheme(false);
+beforeEach(async () => {
+	resetSettingsForTest();
+	await Settings.init({ inMemory: true });
+	ctx = createInteractiveModeContext();
 });
 
+afterEach(() => {
+	ctx.shell.transcript.attach(undefined);
+	term?.dispose();
+	term = undefined;
+	ctx.shell.transcript.clear();
+	resetSettingsForTest();
+});
+
+function terminal(rows: number): TestTerminal {
+	presentUsageRow(ctx, {
+		activity: "2 reads", activityTurnId: "turn-read", usage, model: usageMarker,
+		items: new Set(["request.input", "request.output"]), timestamp: 1,
+	});
+	const transcript = ctx.shell.transcript;
+	const attached = createTestTerminal(() => ({ main: transcript.nodes }), {
+		columns: 120, rows, separator: transcript.separator,
+	});
+	term = attached;
+	transcript.attach({
+		retired: node => attached.backend.retired(node),
+		contentInHistory: node => attached.backend.contentInHistory(node),
+		replayHistory: options => attached.backend.replayHistory(options),
+		redescribe: () => {}, renew: () => {},
+	});
+	return attached;
+}
+
+function append(rows: string[], live = false): void {
+	ctx.present(() => new UiNode("text", { text: rows.join("\n") }), { live });
+}
+
+function written(attached: TestTerminal): string[] {
+	return [...attached.history(), ...attached.rows()].map(row => stripEscapes(row).trim());
+}
+
 describe("request footer retirement", () => {
-	it("preserves later rows when a fully committed footer is demoted and replays no stale footer", () => {
-		const transcript = hiddenTranscript();
+	it("replays demoted metrics without losing or duplicating later rows", () => {
+		const attached = terminal(3);
 		const following = Array.from({ length: 8 }, (_, index) => `following-${index}`);
-		transcript.addChild(block(following));
+		append(following);
+		attached.render();
+		expect(attached.history().join("\n")).toContain(usageMarker);
 
-		const committed = transcript.peekFinalizedBatch(width, 3)!;
-		expect(committed.rows.join("\n")).toContain(usageMarker);
-		transcript.acknowledgeFinalizedBatch(committed.id);
-		demoteLatestUsageRow(transcript);
-
-		const rest = transcript.peekFlushBatch(width)!;
-		transcript.acknowledgeFinalizedBatch(rest.id);
-		const written = [...committed.rows, ...rest.rows];
-		for (const row of following) expect(written.filter(value => value === row)).toHaveLength(1);
-		expect(viewport(transcript, 3)).toEqual([]);
-
-		// A user-triggered reset omits the stale footer; already-written scrollback is not rewritten.
-		transcript.beginReplay();
-		const replay = transcript.peekFinalizedBatch(width, 3)!;
-		expect(replay.rows.join("\n")).not.toContain("2 reads");
-		expect(replay.rows.join("\n")).not.toContain(usageMarker);
-		for (const row of following) expect(replay.rows.filter(value => value === row)).toHaveLength(1);
-		transcript.acknowledgeFinalizedBatch(replay.id);
-		expect(viewport(transcript, 3)).toEqual([]);
+		demoteLatestUsageRow(ctx);
+		attached.render();
+		const rows = written(attached);
+		expect(rows.join("\n")).not.toContain(usageMarker);
+		expect(rows.filter(row => row === "2 reads")).toHaveLength(1);
+		for (const row of following) expect(rows.filter(value => value === row)).toHaveLength(1);
 	});
 
-	it("drops the remaining footer when its activity row already crossed the top edge", () => {
-		const transcript = hiddenTranscript();
-		transcript.addChild(block(["next request"], false));
-		// Two footer rows, a separator and one live row: only the activity row is offscreen.
-		const head = transcript.peekFinalizedBatch(width, 3)!;
-		expect(head.rows.join("\n")).toContain("2 reads");
-		expect(head.rows.join("\n")).not.toContain(usageMarker);
-		transcript.acknowledgeFinalizedBatch(head.id);
+	it("removes remaining metrics when the activity row has already retired", () => {
+		const attached = terminal(3);
+		append(["next request"], true);
+		attached.render();
+		expect(attached.history().join("\n")).toContain("2 reads");
+		expect(attached.history().join("\n")).not.toContain(usageMarker);
+		expect(attached.screen().join("\n")).toContain(usageMarker);
 
-		demoteLatestUsageRow(transcript);
-		const remainder = transcript.peekFinalizedBatch(width, 1);
-		if (remainder) {
-			expect(remainder.rows.join("\n")).not.toContain(usageMarker);
-			expect(remainder.rows.join("\n")).not.toContain("2 reads");
-			transcript.acknowledgeFinalizedBatch(remainder.id);
-		}
-		expect(viewport(transcript, 1)).toEqual(["next request"]);
-		expect(transcript.peekFinalizedBatch(width, 1)).toBeUndefined();
+		demoteLatestUsageRow(ctx);
+		attached.render();
+		const rows = written(attached);
+		expect(rows.join("\n")).not.toContain(usageMarker);
+		expect(rows.filter(row => row === "2 reads")).toHaveLength(1);
+		expect(rows.filter(row => row === "next request")).toHaveLength(1);
 	});
 
-	it("does not commit stale activity or usage while a long answer streams after demotion", () => {
-		const transcript = hiddenTranscript();
-		expect(viewport(transcript, 4).join("\n")).toContain(usageMarker);
-
-		// Message start demotes before the streaming answer is inserted.
-		demoteLatestUsageRow(transcript);
+	it("keeps stale metrics out of history while the next long answer streams", () => {
+		const attached = terminal(4);
+		expect(attached.screen().join("\n")).toContain(usageMarker);
+		demoteLatestUsageRow(ctx);
 		const answer = Array.from({ length: 20 }, (_, index) => `answer-${index}`);
-		transcript.addChild(block(answer, false));
-		const history = transcript.peekFinalizedBatch(width, 4);
-		if (history) {
-			expect(history.rows.join("\n")).not.toContain("2 reads");
-			expect(history.rows.join("\n")).not.toContain(usageMarker);
-			transcript.acknowledgeFinalizedBatch(history.id);
-		}
-		expect(viewport(transcript, 4)).toEqual(answer.slice(-4));
-		expect(transcript.peekFinalizedBatch(width, 4)).toBeUndefined();
+		append(answer, true);
+		attached.render();
+		expect(written(attached).join("\n")).not.toContain(usageMarker);
+		expect(attached.screen()).toEqual(answer.slice(-4).map(row => ` ${row}`));
 	});
 });

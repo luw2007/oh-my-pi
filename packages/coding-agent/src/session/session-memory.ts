@@ -50,7 +50,8 @@ export interface SessionMemoryHost {
 	setHindsightSessionState(state: HindsightSessionState | undefined): void;
 	getMnemopiSessionState(): MnemopiSessionState | undefined;
 	takeMnemopiSessionState(): MnemopiSessionState | undefined;
-	setBaseSystemPrompt(prompt: string[]): void;
+	/** Restores the base prompt captured before a memory promotion; the committed prompt sources stay. */
+	restoreBaseSystemPromptBeforeMemoryPromotion(prompt: string[]): void;
 	refreshBaseSystemPrompt(options?: { deferWhileStreaming?: boolean }): Promise<void>;
 	replaceMemoryTools(tools: AgentTool[]): Promise<void>;
 }
@@ -232,7 +233,7 @@ export class SessionMemory {
 		const resetHindsight = this.#resetHindsightConversationTrackingIfHindsight();
 		const resetMnemopi = this.#resetMnemopiConversationTrackingIfMnemopi();
 		if (hadPromotedMemoryPrompt) {
-			this.#host.setBaseSystemPrompt(this.#baseSystemPromptBeforeMemoryPromotion!);
+			this.#host.restoreBaseSystemPromptBeforeMemoryPromotion(this.#baseSystemPromptBeforeMemoryPromotion!);
 			this.#baseSystemPromptBeforeMemoryPromotion = undefined;
 		}
 		if (resetHindsight || resetMnemopi || hadPromotedMemoryPrompt) {
@@ -309,6 +310,14 @@ export class SessionMemory {
 			return this.#applyMemoryBackend(request.retainMnemopi);
 		});
 		await request.done;
+	}
+
+	/**
+	 * Runs the session's initial backend start as a transition, so prompts and
+	 * disposal wait for the state it installs instead of racing it.
+	 */
+	start(work: () => Promise<void>): Promise<void> {
+		return this.#enqueueTransition(work);
 	}
 
 	/** Runs `work` after every earlier transition; its failure does not block later ones. */

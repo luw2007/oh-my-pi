@@ -11,7 +11,7 @@ import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { Api, AssistantMessage, Context, Model, SimpleStreamOptions, TextContent } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
-import type { TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
+import type { TodoPhase } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
@@ -28,7 +28,6 @@ import type { ThreadService } from "../../src/thread/services";
 import { agentsThreadService } from "../../src/thread/services/agents";
 import { authService } from "../../src/thread/services/auth";
 import { identityThreadService } from "../../src/thread/services/identity";
-import { getApprovalGrants } from "../../src/tools/approval-cache";
 
 /** What the worker-side session reports about itself. */
 export interface FocusSessionReport {
@@ -49,12 +48,16 @@ export interface FocusProbe {
 	/** Release the reply held between its two deltas. */
 	release(): Promise<void>;
 	report(id: string): Promise<FocusSessionReport>;
-	/** Approve approval scope `key` for the rest of the session, as its extension wrapper does. */
-	grantSessionApproval(id: string, key: string): Promise<void>;
-	/** Remember `always-ask-cached` grant `key` in the session's conversation tier. */
-	recordSessionGrant(id: string, key: string): Promise<void>;
 	/** Drop every queued follow-up for good, as queue editing does. */
 	dropFollowUps(id: string): Promise<void>;
+	/** Begin a request trace on the session and record one frame (the fixture's stream does not trace). */
+	beginRequest(id: string): Promise<void>;
+	/** End the session's live request trace. */
+	endRequest(id: string): Promise<void>;
+	/** Whether the session's live request is marked as restarting. */
+	restarting(id: string): Promise<boolean>;
+	/** Record an event on the session's raw SSE capture. */
+	recordRawSse(id: string, data: string): Promise<void>;
 }
 
 /** Test-only boot globals of the probe service. */
@@ -180,16 +183,21 @@ const probe: FocusProbe = {
 		const session = local(id);
 		session.dropQueuedMessages(session.agent.peekFollowUpQueue());
 	},
-	grantSessionApproval: async (id, key) => {
-		local(id).extensionRunner?.grantSessionApproval(key);
+	beginRequest: async id => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("bundled model missing");
+		local(id).requests.begin(model).instrument({}).onSseEvent?.({ event: "message_start", data: "{}", raw: [] });
 	},
-	recordSessionGrant: async (id, key) => {
-		const session = local(id);
-		getApprovalGrants(session.settings.getAgentDir(), session.sessionManager.getSessionId()).record(
-			key,
-			"read",
-			"session",
-		);
+	endRequest: async id => {
+		local(id).requests.release();
+	},
+	restarting: async id => local(id).requests.live?.restarting ?? false,
+	recordRawSse: async (id, data) => {
+		local(id).rawSseDebugBuffer.recordEvent({
+			event: "message",
+			data,
+			raw: ["event: message", `data: ${data}`],
+		});
 	},
 };
 

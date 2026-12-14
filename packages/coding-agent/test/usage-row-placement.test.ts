@@ -1,41 +1,22 @@
-/**
- * Regression coverage for per-turn usage placement across transcript rebuilds.
- * Read-only turns retain compact tool groups while the latest request's metrics
- * appear in a standalone footer below its visible content/tools.
- */
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { describe, expect, it } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
-import { resetSettingsForTest, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { ChatTranscriptBuilder } from "@oh-my-pi/pi-tui/chat/chat-transcript-builder";
-import {
-	chatTranscriptDisplayPreferences,
-	setChatTranscriptDisplayPreferences,
-} from "@oh-my-pi/pi-tui/chat/display-preferences";
-import { AssistantMessageComponent } from "@oh-my-pi/pi-tui/chat/assistant-message";
-import { ReadToolGroupComponent } from "@oh-my-pi/pi-tui/chat/read-tool-group";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
-import { TranscriptContainer } from "@oh-my-pi/pi-tui/chrome/transcript-container";
-import {
-	appendUsageRow,
-	demoteLatestUsageRow,
-	isUsageRowBlock,
-	isUsageRowVisible,
-	transferLatestUsageRow,
-} from "@oh-my-pi/pi-tui/overlays/usage-row";
+import type { Message } from "@oh-my-pi/pi-ai";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
+import { journalCompletion } from "@oh-my-pi/pi-coding-agent/session/model-usage-journal";
 import type { SessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
-import { TUI } from "@oh-my-pi/pi-tui";
-import { formatNumber } from "@oh-my-pi/pi-utils";
-import { VirtualTerminal } from "../../tui/test/virtual-terminal";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { STEP_SUMMARY_PURPOSE } from "@oh-my-pi/pi-coding-agent/step-summary/step-summarizer";
+import { STEP_SUMMARY_MARKER } from "@oh-my-pi/pi-coding-agent/utils/caption";
+import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
+import { USAGE_ITEMS } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/usage-row";
+import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
-
-import { cfgDisplayMergePerTurnTokenUsage, cfgDisplayShowTokenUsage } from "@oh-my-pi/pi-coding-agent/modes/settings";
 
 // 4242 → "4.2K": distinctive enough not to collide with a read group's render.
 const USAGE_INPUT = 4242;
-const USAGE_LABEL = formatNumber(USAGE_INPUT);
+const USAGE_LABEL = "4.2K";
 // Fixed local wall-clock time so the rendered stamp is deterministic across time zones.
 // Single-digit month/day/hour/minute/second exercise the formatter's zero-padding.
 const USAGE_TS = new Date(2026, 0, 2, 3, 4, 5).getTime();
@@ -43,579 +24,242 @@ const USAGE_TS_LABEL = "2026-01-02 03:04:05";
 const SECOND_USAGE_TS = new Date(2026, 0, 2, 3, 4, 6).getTime();
 const SECOND_USAGE_TS_LABEL = "2026-01-02 03:04:06";
 
-function readTurn(
-	toolCallId = "r1",
-	filePath = "src/foo.ts",
-	usageInput = USAGE_INPUT,
-	timestamp = USAGE_TS,
-): AgentMessage[] {
-	const assistant = {
-		role: "assistant",
-		content: [{ type: "toolCall", id: toolCallId, name: "read", arguments: { path: filePath } }],
-		api: "anthropic-messages",
-		provider: "anthropic",
-		model: "claude-sonnet-4-5",
-		stopReason: "stop",
-		usage: {
-			input: usageInput,
-			output: 7,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: usageInput + 7,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		timestamp,
-	} as unknown as AgentMessage;
-	const toolResult = {
-		role: "toolResult",
-		toolCallId,
-		toolName: "read",
-		content: [{ type: "text", text: "line1\nline2" }],
-		timestamp,
-	} as unknown as AgentMessage;
-	return [assistant, toolResult];
+type Assistant = Extract<AgentMessage, { role: "assistant" }>;
+
+/** Whether `text` holds a request usage row: the turn footer also counts tokens, so its line is skipped. */
+function hasUsageRow(text: string): boolean {
+	return text.split("\n").some(line => line.includes(USAGE_LABEL) && !line.includes("this turn"));
 }
 
-function makeHarness(showTokenUsage: boolean): { ctx: InteractiveModeContext; helpers: UiHelpers } {
+function assistant(content: Assistant["content"], input = USAGE_INPUT, timestamp = USAGE_TS): Assistant {
+	const message = createAssistantMessage("done");
+	return { ...message, content, timestamp, usage: { ...message.usage, input, output: 7, totalTokens: input + 7 } };
+}
+
+function readTurn(id = "r1", path = "src/foo.ts", input = USAGE_INPUT, timestamp = USAGE_TS): AgentMessage[] {
+	return [
+		assistant([{ type: "toolCall", id, name: "read", arguments: { path } }], input, timestamp),
+		{
+			role: "toolResult",
+			toolCallId: id,
+			toolName: "read",
+			content: [{ type: "text", text: "line1\nline2" }],
+			timestamp,
+			isError: false,
+		},
+	];
+}
+
+function replay(messages: AgentMessage[], showTokenUsage = true) {
 	const ctx = createInteractiveModeContext({
-		settings: Settings.isolated({ "display.showTokenUsage": showTokenUsage }),
+		settings: Settings.isolated({
+			"display.usage.items": showTokenUsage ? USAGE_ITEMS.filter(item => item.startsWith("request.")) : [],
+		}),
 	});
 	const helpers = new UiHelpers(ctx);
-	ctx.addMessageToChat = helpers.addMessageToChat.bind(helpers);
-	return { ctx, helpers };
+	ctx.addMessageToChat = message => helpers.addMessageToChat(message);
+	helpers.renderSessionContext({ messages } as SessionContext);
+	return blockTexts(ctx);
+}
+
+/** The transcript's blocks, each painted on its own as plain rows. */
+function blockTexts(ctx: InteractiveModeContext): string[] {
+	return ctx.shell.transcript.blocks().map(block =>
+		createTestTerminal(() => ({ main: [block.node] }), {
+			columns: 120,
+			rows: 200,
+		})
+			.screen()
+			.join("\n"),
+	);
 }
 
 describe("UiHelpers.renderSessionContext token-usage row placement", () => {
-	beforeAll(async () => {
-		await initTheme();
+	it("places the latest request metrics after a compact read-only group", () => {
+		const blocks = replay(readTurn());
+		const group = blocks.findIndex(text => text.includes("src/foo.ts"));
+		const metrics = blocks.findIndex(hasUsageRow);
+		expect(group).toBeGreaterThanOrEqual(0);
+		expect(metrics).toBeGreaterThan(group);
+		expect(blocks[group]).not.toContain(USAGE_TS_LABEL);
+		expect(blocks[metrics]).toContain(USAGE_TS_LABEL);
+		expect(blocks.filter(hasUsageRow)).toHaveLength(1);
 	});
 
-	beforeEach(async () => {
-		await Settings.init({ inMemory: true, cwd: process.cwd() });
-		cfgDisplayShowTokenUsage.set(settings, true);
-	});
-	afterEach(() => {
-		resetSettingsForTest();
-	});
-
-	it("places the latest usage row after the read group for a read-only turn", () => {
-		const { ctx, helpers } = makeHarness(true);
-		helpers.renderSessionContext({ messages: readTurn() } as SessionContext);
-
-		const children = ctx.chatContainer.children;
-		const group = children.find(
-			(component): component is ReadToolGroupComponent => component instanceof ReadToolGroupComponent,
-		);
-		expect(group).toBeDefined();
-
-		const footer = children[children.length - 1]!;
-		expect(isUsageRowBlock(footer)).toBe(true);
-		expect(isUsageRowVisible(footer)).toBe(true);
-		expect(children.indexOf(group!)).toBeLessThan(children.indexOf(footer));
-		expect(group!.render(120).join("\n")).not.toContain(USAGE_LABEL);
-		expect(footer.render(120).join("\n")).toContain(USAGE_LABEL);
-		expect(footer.render(120).join("\n")).toContain(USAGE_TS_LABEL);
-	});
-
-	it("interleaves consecutive read-only turns with their paths in one group", () => {
-		const { ctx, helpers } = makeHarness(true);
-		const messages = [...readTurn(), ...readTurn("r2", "src/bar.ts", 2121, SECOND_USAGE_TS)];
-		helpers.renderSessionContext({ messages } as SessionContext);
-
-		const groups = ctx.chatContainer.children.filter(
-			(component): component is ReadToolGroupComponent => component instanceof ReadToolGroupComponent,
-		);
+	it("keeps consecutive read history with only the latest request metrics", () => {
+		const blocks = replay([...readTurn(), ...readTurn("r2", "src/bar.ts", 2121, SECOND_USAGE_TS)]);
+		const groups = blocks.filter(text => text.includes("src/foo.ts"));
 		expect(groups).toHaveLength(1);
-		const rendered = Bun.stripANSI(ctx.chatContainer.render(120).join("\n"));
-		expect(rendered.indexOf("src/foo.ts")).toBeLessThan(rendered.indexOf("src/bar.ts"));
-		expect(rendered).not.toContain(USAGE_LABEL);
+		expect(groups[0]).toContain("src/bar.ts");
+		expect(groups[0]!.indexOf("src/foo.ts")).toBeLessThan(groups[0]!.indexOf("src/bar.ts"));
+		expect(groups[0]).not.toContain(SECOND_USAGE_TS_LABEL);
+		const rendered = blocks.join("\n");
 		expect(rendered).not.toContain(USAGE_TS_LABEL);
+		expect(rendered).not.toContain(USAGE_LABEL);
 		expect(rendered).toContain(SECOND_USAGE_TS_LABEL);
-		const footers = ctx.chatContainer.children.filter(isUsageRowBlock);
-		expect(footers).toHaveLength(2);
-		expect(footers.map(isUsageRowVisible)).toEqual([false, true]);
-	});
-
-	it("rebuilds hidden history with one summary per turn", () => {
-		const { ctx, helpers } = makeHarness(true);
-		ctx.chatContainer.setToolActivityVisible(false);
-		helpers.renderSessionContext({
-			messages: [
-				{ role: "user", content: "one", timestamp: 1 },
-				...bashTurn(),
-				{ role: "user", content: "two", timestamp: 2 },
-				...readTurn(),
-			],
-		} as SessionContext);
-		const footers = ctx.chatContainer.children.filter(isUsageRowBlock);
-		expect(footers).toHaveLength(2);
-		const first = Bun.stripANSI(footers[0]!.render(120).join("\n"));
-		const second = Bun.stripANSI(footers[1]!.render(120).join("\n"));
-		expect(first).toContain("1 command");
-		expect(first).not.toContain(USAGE_LABEL);
-		expect(second).toContain("1 read");
-		expect(second).toContain(USAGE_LABEL);
+		expect(rendered).toContain("2.1K");
 	});
 
 	it("renders no usage row when showTokenUsage is off", () => {
-		const { ctx, helpers } = makeHarness(false);
-		cfgDisplayMergePerTurnTokenUsage.set(ctx.settings, true);
-		helpers.renderSessionContext({ messages: readTurn() } as SessionContext);
-
-		const children = ctx.chatContainer.children;
-		expect(children.some(c => c.render(120).join("\n").includes(USAGE_LABEL))).toBe(false);
-		const group = children.find(child => child instanceof ReadToolGroupComponent)!;
-		const rendered = ctx.chatContainer.render(120).join("\n").trimEnd();
-		expect(rendered).toContain("src/foo.ts");
-		expect(rendered.endsWith(group.render(120).join("\n").trimEnd())).toBe(true);
+		const blocks = replay(readTurn(), false);
+		expect(blocks.some(hasUsageRow)).toBe(false);
+		// Last block is the read group, not a usage row.
+		expect(blocks.at(-1)).toContain("src/foo.ts");
 	});
 
-	it("merges a tool-use turn into its completed token total only when both display settings are enabled", () => {
-		const { ctx, helpers } = makeHarness(true);
-		cfgDisplayMergePerTurnTokenUsage.set(ctx.settings, true);
-		const toolUse = {
-			role: "assistant",
-			content: [{ type: "toolCall", id: "read-1", name: "read", arguments: { path: "src/foo.ts" } }],
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: "claude-sonnet-4-5",
-			stopReason: "toolUse",
-			usage: {
-				input: USAGE_INPUT,
-				output: 7,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: USAGE_INPUT + 7,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			timestamp: USAGE_TS,
-		};
-		const complete = {
-			...toolUse,
-			content: [{ type: "text", text: "done" }],
-			stopReason: "stop",
-			usage: { ...toolUse.usage, input: 100, totalTokens: 107 },
-			completedAt: USAGE_TS + 1_000,
-		} as unknown as AgentMessage;
-		helpers.renderSessionContext({
-			messages: [{ role: "user", content: "inspect", timestamp: USAGE_TS - 1_000 }, toolUse, complete],
-		} as SessionContext);
-
-		const rendered = Bun.stripANSI(ctx.chatContainer.render(120).join("\n"));
-		expect(rendered).toContain("4.4K tok this turn");
-		expect(rendered).not.toContain(USAGE_TS_LABEL);
+	it("keeps a standalone usage row, with the turn's local timestamp, below a non-read turn", () => {
+		const blocks = replay([assistant([{ type: "text", text: "done" }])]);
+		expect(blocks[0]).toContain("done");
+		expect(blocks.at(-1)).toContain(USAGE_TS_LABEL);
+		expect(hasUsageRow(blocks.at(-1) ?? "")).toBe(true);
+		expect(blocks.at(-1)).not.toContain("done");
 	});
 });
 
-describe("UiHelpers.renderSessionContext native turn usage", () => {
-	beforeAll(async () => {
-		await initTheme();
-	});
-
-	it("attaches a completed subagent turn total to its final answer", () => {
-		const { ctx, helpers } = makeHarness(true);
-		const messages = [
-			{ role: "user", content: "inspect", timestamp: 1_000 },
-			{
-				role: "assistant",
-				content: [{ type: "text", text: "done" }],
-				api: "anthropic-messages",
-				provider: "anthropic",
-				model: "claude-sonnet-4-5",
-				stopReason: "stop",
-				usage: {
-					input: USAGE_INPUT,
-					output: 7,
-					cacheRead: 0,
-					cacheWrite: 0,
-					totalTokens: USAGE_INPUT + 7,
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-				},
-				timestamp: 2_000,
-				completedAt: 3_000,
-			} as unknown as AgentMessage,
-		];
-		helpers.renderSessionContext({ messages } as SessionContext);
-
-		const assistant = ctx.chatContainer.children.find(
-			(component): component is AssistantMessageComponent => component instanceof AssistantMessageComponent,
-		);
-		expect(
-			assistant
-				?.describe({ cols: 120, reduceMotion: false, dark: true, supports: () => true, feature: () => true })
-				.c?.some(child => "p" in child && child.p?.role === "omp.turn.usage"),
-		).toBe(true);
-	});
-});
-describe("ChatTranscriptBuilder token-usage row timestamp", () => {
-	beforeEach(async () => {
-		await Settings.init({ inMemory: true, cwd: process.cwd() });
-		cfgDisplayShowTokenUsage.set(settings, true);
-	});
-	afterEach(() => {
-		resetSettingsForTest();
-	});
-
-	it("renders the turn's local timestamp on the rebuilt usage row", () => {
-		const builder = new ChatTranscriptBuilder({
-			ui: { requestRender: () => {}, requestComponentRender: () => {} } as unknown as TUI,
-			cwd: process.cwd(),
-			requestRender: () => {},
-		});
-		const message = {
-			role: "assistant",
-			content: [{ type: "text", text: "done" }],
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: "claude-sonnet-4-5",
-			stopReason: "stop",
-			usage: {
-				input: USAGE_INPUT,
-				output: 7,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: USAGE_INPUT + 7,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			timestamp: USAGE_TS,
-		} as unknown as AgentMessage;
-		builder.rebuild([{ type: "message", id: "m1", parentId: null, timestamp: new Date(0).toISOString(), message }]);
-		const children = builder.container.children;
-		const last = children[children.length - 1]!;
-		const rendered = last.render(120).join("\n");
-		expect(rendered).toContain(USAGE_TS_LABEL);
-		expect(rendered).toContain(USAGE_LABEL);
-	});
-
-	it("deep-links tool-only assistant entries to their first rendered row", () => {
-		const builder = new ChatTranscriptBuilder({
-			ui: new TUI(new VirtualTerminal(120, 20)),
-			cwd: process.cwd(),
-			requestRender: () => {},
-		});
-		const message: AssistantMessage = {
-			role: "assistant",
-			content: [{ type: "toolCall", id: "call-1", name: "bash", arguments: { command: "echo ok" } }],
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: "claude-sonnet-4-5",
-			stopReason: "toolUse",
-			usage: {
-				input: 1,
-				output: 1,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 2,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			timestamp: 1_000,
-		};
-		builder.rebuild([
-			{ type: "message", id: "tool-entry", parentId: null, timestamp: new Date(0).toISOString(), message },
-		]);
-
-		const rendered = builder.container.render(120);
-		// Shell visualization (on by default) draws the command as pseudo code.
-		expect(Bun.stripANSI(rendered.join("\n"))).toContain('print("ok")');
-		expect(builder.rowForEntry("tool-entry")).toBe(0);
-	});
-
-	it("keeps only the latest read metrics visible on the reusable transcript-builder path", () => {
-		const builder = new ChatTranscriptBuilder({
-			ui: { requestRender: () => {}, requestComponentRender: () => {} } as unknown as TUI,
-			cwd: process.cwd(),
-			requestRender: () => {},
-		});
-		const messages = [...readTurn(), ...readTurn("r2", "src/bar.ts", 2121, SECOND_USAGE_TS)];
-		builder.rebuild(
-			messages.map((message, index) => ({
-				type: "message",
-				id: `m${index}`,
-				parentId: index === 0 ? null : `m${index - 1}`,
-				timestamp: new Date(0).toISOString(),
-				message,
-			})),
-		);
-
-		const groups = builder.container.children.filter(
-			(component): component is ReadToolGroupComponent => component instanceof ReadToolGroupComponent,
-		);
-		expect(groups).toHaveLength(1);
-		const footers = builder.container.children.filter(isUsageRowBlock);
-		expect(footers).toHaveLength(2);
-		expect(footers.map(isUsageRowVisible)).toEqual([false, true]);
-		const rendered = builder.container.render(120).join("\n");
-		expect(rendered).not.toContain(USAGE_TS_LABEL);
-		expect(rendered).toContain(SECOND_USAGE_TS_LABEL);
-		expect(groups[0]!.render(120).join("\n")).not.toContain(USAGE_LABEL);
-	});
-});
-
-function bashTurn(): AgentMessage[] {
-	const [assistant, result] = readTurn();
-	return [
+describe("UiHelpers.renderSessionContext step captions", () => {
+	const bashTurn: Message[] = [
+		assistant([{ type: "toolCall", id: "b1", name: "bash", arguments: { command: "bun check" } }]),
 		{
-			...assistant,
-			content: [{ type: "toolCall", id: "r1", name: "bash", arguments: { command: "echo ok" } }],
-		} as AgentMessage,
+			role: "toolResult",
+			toolCallId: "b1",
+			toolName: "bash",
+			content: [{ type: "text", text: "ok" }],
+			timestamp: USAGE_TS,
+			isError: false,
+		},
+	];
+
+	const CAPTION = "Ran the build checks";
+
+	/** A session holding a prompt, then `bashTurn`, with the step's caption saved. */
+	function sessionWithCaption(): SessionManager {
+		const sessionManager = SessionManager.inMemory(process.cwd());
+		sessionManager.appendMessage({ role: "user", content: "run the checks", timestamp: 1 });
+		for (const message of bashTurn) sessionManager.appendMessage(message);
+		journalCompletion(sessionManager, { purpose: STEP_SUMMARY_PURPOSE, role: "tiny" })?.(
+			createAssistantMessage(CAPTION),
+		);
+		return sessionManager;
+	}
+
+	/** The usage row of `bashTurn` as rebuilt from `sessionManager`'s selected branch. */
+	function rebuiltUsageRow(sessionManager: SessionManager, stepSummaries: boolean): string | undefined {
+		const ctx = createInteractiveModeContext({
+			sessionManager,
+			settings: Settings.isolated({
+				"display.usage.items": [...USAGE_ITEMS],
+				"display.stepSummaries": stepSummaries,
+			}),
+		});
+		const helpers = new UiHelpers(ctx);
+		ctx.addMessageToChat = message => helpers.addMessageToChat(message);
+		helpers.renderSessionContext({ messages: bashTurn } as SessionContext);
+		return blockTexts(ctx).find(hasUsageRow);
+	}
+
+	it("shows the caption saved for a step on its rebuilt usage row", () => {
+		const row = rebuiltUsageRow(sessionWithCaption(), true);
+		expect(row).toContain(`${STEP_SUMMARY_MARKER} ${CAPTION}`);
+		expect(row).toContain(USAGE_TS_LABEL);
+	});
+
+	it("leaves the usage row bare while display.stepSummaries is off", () => {
+		const row = rebuiltUsageRow(sessionWithCaption(), false);
+		expect(row).toContain(USAGE_TS_LABEL);
+		expect(row).not.toContain(CAPTION);
+	});
+});
+
+function harness(showTokenUsage = true, mergePerTurnTokenUsage = false) {
+	const ctx = createInteractiveModeContext({ settings: Settings.isolated({
+		"display.usage.items": [...USAGE_ITEMS],
+		"display.showTokenUsage": showTokenUsage,
+		"display.mergePerTurnTokenUsage": mergePerTurnTokenUsage,
+	}) });
+	const helpers = new UiHelpers(ctx);
+	ctx.addMessageToChat = (message, options) => helpers.addMessageToChat(message, options);
+	return { ctx, helpers };
+}
+
+function commandTurn(): AgentMessage[] {
+	const [request, result] = readTurn();
+	return [
+		{ ...request, content: [{ type: "toolCall", id: "r1", name: "bash", arguments: { command: "echo ok" } }] } as AgentMessage,
 		{ ...result, toolName: "bash", content: [{ type: "text", text: "ok" }] } as AgentMessage,
 	];
 }
 
-describe("UsageRowBlock demotion lifecycle", () => {
-	beforeAll(async () => {
-		await initTheme();
-	});
-	beforeEach(async () => {
-		await Settings.init({ inMemory: true, cwd: process.cwd() });
-		cfgDisplayShowTokenUsage.set(settings, true);
-	});
-	afterEach(() => {
-		resetSettingsForTest();
+const rowsOf = (ctx: InteractiveModeContext) => blockTexts(ctx).join("\n").split("\n").map(line => line.trim());
+const requestsOf = (ctx: InteractiveModeContext) => rowsOf(ctx).filter(line => !line.includes("this turn")).join("\n");
+
+describe("request footer lifecycle", () => {
+	it("keeps one activity summary per historical turn while hiding superseded metrics", () => {
+		const { ctx, helpers } = harness();
+		ctx.toolActivity = "hidden";
+		helpers.renderSessionContext({ messages: [
+			{ role: "user", content: "one", timestamp: 1 }, ...commandTurn(),
+			{ role: "user", content: "two", timestamp: 2 }, ...readTurn("r2", "src/bar.ts", 2121, SECOND_USAGE_TS),
+		] } as SessionContext);
+		const rows = rowsOf(ctx);
+		expect(rows.filter(line => line === "1 command")).toHaveLength(1);
+		expect(rows.filter(line => line === "1 read")).toHaveLength(1);
+		expect(requestsOf(ctx)).not.toContain(USAGE_LABEL);
+		expect(requestsOf(ctx)).toContain("2.1K");
 	});
 
-	it("demoteLatestUsageRow is a no-op on an empty container", () => {
-		const container = new TranscriptContainer();
-		expect(() => demoteLatestUsageRow(container)).not.toThrow();
-		expect(container.children.filter(isUsageRowBlock)).toHaveLength(0);
-	});
-
-	it("demoteLatestUsageRow hides usage but keeps the turn's activity summary", () => {
-		const { ctx, helpers } = makeHarness(true);
-		ctx.chatContainer.setToolActivityVisible(false);
-		helpers.renderSessionContext({ messages: bashTurn() } as SessionContext);
-		const footer = ctx.chatContainer.children.at(-1)!;
-		expect(isUsageRowBlock(footer)).toBe(true);
-		expect(isUsageRowVisible(footer)).toBe(true);
-		const before = Bun.stripANSI(footer.render(120).join("\n"));
-		expect(before).toContain(USAGE_LABEL);
-		demoteLatestUsageRow(ctx.chatContainer);
-		expect(ctx.chatContainer.children.at(-1)).toBe(footer);
-		expect(isUsageRowVisible(footer)).toBe(false);
-		const after = Bun.stripANSI(footer.render(120).join("\n"));
-		expect(after).not.toContain(USAGE_LABEL);
-		expect(after).toContain("1 command");
-	});
-
-	it("second turn start demotes the first turn's footer before appending", () => {
-		const { ctx, helpers } = makeHarness(true);
-		helpers.renderSessionContext({ messages: bashTurn() } as SessionContext);
-		const footer = ctx.chatContainer.children.at(-1)!;
-		expect(isUsageRowVisible(footer)).toBe(true);
-		helpers.addMessageToChat(readTurn()[0]!);
-		expect(ctx.chatContainer.children).toContain(footer);
-		expect(isUsageRowVisible(footer)).toBe(false);
-	});
-
-	it("showTokenUsage=false: every turn keeps its own hidden activity summary", () => {
-		const { ctx, helpers } = makeHarness(false);
-		ctx.chatContainer.setToolActivityVisible(false);
-		const nextTurn = readTurn("r2", "src/bar.ts");
-		const messages = [
+	it.each([true, false])("retains hidden activity summaries across replay and live continuation (usage %s)", showUsage => {
+		const { ctx, helpers } = harness(showUsage);
+		ctx.toolActivity = "hidden";
+		const [command, commandResult] = commandTurn();
+		const [read, readResult] = readTurn("r2");
+		const complete = assistant([{ type: "text", text: "done" }]);
+		helpers.renderSessionContext({ messages: [
 			{ role: "user", content: "one", timestamp: 1 },
-			...bashTurn(),
-			{ role: "user", content: "two", timestamp: 2 },
-			...nextTurn,
-		] as AgentMessage[];
-		helpers.renderSessionContext({ messages } as SessionContext);
-		const summaries = ctx.chatContainer.children
-			.filter(isUsageRowBlock)
-			.map(row => Bun.stripANSI(row.render(120).join("\n")).trim())
-			.filter(Boolean);
-		expect(summaries).toEqual(["1 command", "1 read"]);
-		// A live continuation after replay starts a new turn without erasing either summary.
-		helpers.addMessageToChat({ role: "user", content: "three", timestamp: 3 } as AgentMessage);
-		helpers.addMessageToChat(readTurn("r3")[0]!);
-		expect(
-			ctx.chatContainer.children
-				.filter(isUsageRowBlock)
-				.map(row => Bun.stripANSI(row.render(120).join("\n")).trim())
-				.filter(Boolean),
-		).toEqual(["1 command", "1 read"]);
+			{ ...command, stopReason: "toolUse" }, commandResult,
+			{ ...read, stopReason: "toolUse" }, readResult, complete,
+			{ role: "user", content: "two", timestamp: 2 }, ...readTurn("r3", "src/next.ts"),
+		] } as SessionContext);
+		const summaries = () => rowsOf(ctx).filter(line => /^\d+ (?:command|read)/.test(line));
+		expect(summaries()).toEqual(["1 command · 1 read", "1 read"]);
+		helpers.addMessageToChat({ role: "user", content: "three", timestamp: 3 });
+		expect(summaries()).toEqual(["1 command · 1 read", "1 read"]);
+		if (!showUsage) expect(requestsOf(ctx)).not.toContain(USAGE_LABEL);
 	});
 
-	it("aggregates a turn's tool-use continuations into one summary, replayed and incremental", () => {
-		const [first, firstResult] = bashTurn();
-		const [second, secondResult] = readTurn("r2");
-		const [third] = readTurn("r3");
-		const turn = [
-			{ ...first, stopReason: "toolUse" },
-			firstResult,
-			{ ...second, stopReason: "toolUse" },
-			secondResult,
-			{ ...third, content: [{ type: "text", text: "done" }] },
-		] as AgentMessage[];
-		const next = readTurn("r4", "src/next.ts");
-		const messages = [
-			{ role: "user", content: "one", timestamp: 1 },
-			...turn,
-			{ role: "user", content: "two", timestamp: 2 },
-			...next,
-		] as AgentMessage[];
-		const visibleSummaries = (container: TranscriptContainer) =>
-			container.children
-				.filter(isUsageRowBlock)
-				.map(row => Bun.stripANSI(row.render(120).join("\n")).trim())
-				.filter(Boolean);
-
-		const { ctx, helpers } = makeHarness(false);
-		ctx.chatContainer.setToolActivityVisible(false);
-		helpers.renderSessionContext({ messages } as SessionContext);
-		expect(visibleSummaries(ctx.chatContainer)).toEqual(["1 command · 1 read", "1 read"]);
-
-		const builder = new ChatTranscriptBuilder({
-			ui: { requestRender: () => {}, requestComponentRender: () => {} } as unknown as TUI,
-			cwd: process.cwd(),
-			requestRender: () => {},
-		});
-		builder.container.setToolActivityVisible(false);
-		const previousPreferences = { ...chatTranscriptDisplayPreferences };
-		setChatTranscriptDisplayPreferences({ showTokenUsage: false });
-		try {
-			builder.rebuild(
-				messages.map((message, index) => ({
-					type: "message",
-					id: `m${index}`,
-					parentId: index === 0 ? null : `m${index - 1}`,
-					timestamp: new Date(0).toISOString(),
-					message,
-				})),
-			);
-		} finally {
-			setChatTranscriptDisplayPreferences(previousPreferences);
-		}
-		expect(visibleSummaries(builder.container)).toEqual(["1 command · 1 read", "1 read"]);
-	});
-
-	it("rebuild then addMessageToChat demotes the replayed footer", () => {
-		const { ctx, helpers } = makeHarness(true);
+	it("rebuild then addMessageToChat demotes the replayed request metrics", () => {
+		const { ctx, helpers } = harness();
 		helpers.renderSessionContext({ messages: readTurn() } as SessionContext);
-		const footer = ctx.chatContainer.children.at(-1)!;
-		expect(isUsageRowVisible(footer)).toBe(true);
-		helpers.addMessageToChat(bashTurn()[0]!);
-		expect(isUsageRowVisible(footer)).toBe(false);
-		expect(footer.render(120).join("\n")).not.toContain(USAGE_LABEL);
+		expect(requestsOf(ctx)).toContain(USAGE_LABEL);
+		helpers.addMessageToChat(assistant([{ type: "text", text: "next" }], 2121, SECOND_USAGE_TS));
+		expect(requestsOf(ctx)).not.toContain(USAGE_LABEL);
+	});
+
+	it("showTokenUsage=false omits request metrics even with turn merging enabled", () => {
+		const { ctx, helpers } = harness(false, true);
+		helpers.renderSessionContext({ messages: readTurn() } as SessionContext);
+		expect(requestsOf(ctx)).not.toContain(USAGE_LABEL);
+		expect(requestsOf(ctx)).not.toContain(USAGE_TS_LABEL);
 	});
 });
 
-describe("transferLatestUsageRow", () => {
-	it("transfers the latest usage row from source to destination", () => {
-		const source = new TranscriptContainer();
-		const destination = new TranscriptContainer();
-		appendUsageRow(source, { usage: (readTurn()[0] as AssistantMessage).usage });
-		const footer = source.children.at(-1)!;
-		expect(isUsageRowVisible(footer)).toBe(true);
-		// Rebuild moves the staged children before transferring their latest-row ownership.
-		source.removeChild(footer);
-		destination.addChild(footer);
-		transferLatestUsageRow(source, destination);
-		expect(source.children).not.toContain(footer);
-		expect(destination.children).toContain(footer);
-		demoteLatestUsageRow(source);
-		expect(isUsageRowVisible(footer)).toBe(true);
-		demoteLatestUsageRow(destination);
-		expect(isUsageRowVisible(footer)).toBe(false);
-	});
-
-	it("preserves an existing destination footer if it's later than the transferred row", () => {
-		const source = new TranscriptContainer();
-		const destination = new TranscriptContainer();
-		const usage = (readTurn()[0] as AssistantMessage).usage;
-		appendUsageRow(destination, { usage });
-		const existing = destination.children.at(-1)!;
-		appendUsageRow(source, { usage });
-		const staged = source.children.at(-1)!;
-		source.removeChild(staged);
-		destination.removeChild(existing);
-		destination.addChild(staged);
-		destination.addChild(existing);
-		transferLatestUsageRow(source, destination);
-		expect(destination.children).toEqual([staged, existing]);
-		expect(isUsageRowVisible(staged)).toBe(false);
-		expect(isUsageRowVisible(existing)).toBe(true);
-		demoteLatestUsageRow(destination);
-		expect(isUsageRowVisible(existing)).toBe(false);
-	});
-});
-
-describe("transferLatestUsageRow stable turn identity", () => {
-	beforeAll(async () => {
-		await initTheme();
-	});
-
-	it("collapses a replayed partial of the same logical turn into the preserved later summary", () => {
-		const staged = new TranscriptContainer();
-		const destination = new TranscriptContainer();
-		destination.setToolActivityVisible(false);
-		const usage = (readTurn()[0] as AssistantMessage).usage;
-		appendUsageRow(staged, { activity: "1 read", activityTurnId: "call-1", usage });
-		const replayed = staged.children.at(-1)!;
-		appendUsageRow(destination, { activity: "1 command · 1 read", activityTurnId: "call-1", usage });
-		const preserved = destination.children.at(-1)!;
-		destination.removeChild(preserved);
-		destination.addChild(replayed);
-		destination.addChild(preserved);
-		transferLatestUsageRow(staged, destination);
-		expect(destination.children).toEqual([replayed, preserved]);
-		expect(Bun.stripANSI(replayed.render(120).join("\n")).trim()).toBe("");
-		expect(isUsageRowVisible(replayed)).toBe(false);
-		expect(isUsageRowVisible(preserved)).toBe(true);
-		expect(Bun.stripANSI(preserved.render(120).join("\n"))).toContain("1 command · 1 read");
-	});
-
-	it("keeps both summaries when the interrupted turn's id differs from the live turn's", () => {
-		const staged = new TranscriptContainer();
-		const destination = new TranscriptContainer();
-		destination.setToolActivityVisible(false);
-		const usage = (readTurn()[0] as AssistantMessage).usage;
-		appendUsageRow(staged, { activity: "1 read", activityTurnId: "call-1", usage });
-		const replayed = staged.children.at(-1)!;
-		appendUsageRow(destination, { activity: "1 command", activityTurnId: "call-2", usage });
-		const preserved = destination.children.at(-1)!;
-		destination.removeChild(preserved);
-		destination.addChild(replayed);
-		destination.addChild(preserved);
-		transferLatestUsageRow(staged, destination);
-		expect(Bun.stripANSI(replayed.render(120).join("\n"))).toContain("1 read");
-		expect(Bun.stripANSI(preserved.render(120).join("\n"))).toContain("1 command");
-		expect(isUsageRowVisible(replayed)).toBe(false);
-		expect(isUsageRowVisible(preserved)).toBe(true);
-	});
-});
-
-describe("preserveExistingChat footer ownership", () => {
-	beforeEach(async () => {
-		await Settings.init({ inMemory: true, cwd: process.cwd() });
-		cfgDisplayShowTokenUsage.set(settings, true);
-	});
-	afterEach(() => {
-		resetSettingsForTest();
-	});
-
-	it("keeps the preserved later footer latest after staged replay", async () => {
-		const messages = readTurn();
-		const context = { messages } as SessionContext;
-		const ctx = createInteractiveModeContext({
-			settings: Settings.isolated({ "display.showTokenUsage": true }),
-			session: { isStreaming: true, buildTranscriptSessionContext: () => context },
-			hideToolActivity: true,
-		});
-		const helpers = new UiHelpers(ctx);
-		ctx.addMessageToChat = helpers.addMessageToChat.bind(helpers);
-		ctx.renderSessionContext = helpers.renderSessionContext.bind(helpers);
-		ctx.chatContainer.setToolActivityVisible(false);
-		appendUsageRow(ctx.chatContainer, {
-			activity: "preserved activity",
-			usage: (messages[0] as AssistantMessage).usage,
-		});
-		const preserved = ctx.chatContainer.children.at(-1)!;
-		await helpers.renderInitialMessages({ preserveExistingChat: true });
-		const footers = ctx.chatContainer.children.filter(isUsageRowBlock);
-		expect(footers).toHaveLength(2);
-		expect(footers.at(-1)).toBe(preserved);
-		expect(footers.map(isUsageRowVisible)).toEqual([false, true]);
-		demoteLatestUsageRow(ctx.chatContainer);
-		expect(isUsageRowVisible(preserved)).toBe(false);
-		expect(Bun.stripANSI(preserved.render(120).join("\n"))).toContain("preserved activity");
+describe("merged turn totals", () => {
+	it.each([
+		{ show: true, merge: true, expected: true },
+		{ show: true, merge: false, expected: false },
+		{ show: false, merge: true, expected: false },
+		{ show: false, merge: false, expected: false },
+	])("merges only with both display toggles (show $show, merge $merge)", ({ show, merge, expected }) => {
+		const { ctx, helpers } = harness(show, merge);
+		const [request, result] = readTurn();
+		const complete = assistant([{ type: "text", text: "done" }], 100, USAGE_TS + 1000);
+		helpers.renderSessionContext({ messages: [
+			{ role: "user", content: "inspect", timestamp: USAGE_TS - 1000 },
+			{ ...request, stopReason: "toolUse" }, result, { ...complete, completedAt: USAGE_TS + 1000 },
+		] } as SessionContext);
+		const rendered = rowsOf(ctx).join("\n");
+		if (expected) {
+			expect(rendered).toContain("4.4K tok this turn");
+			expect(rendered).not.toContain(USAGE_TS_LABEL);
+		} else expect(rendered).not.toContain("4.4K tok this turn");
 	});
 });

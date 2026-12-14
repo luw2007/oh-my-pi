@@ -1,16 +1,17 @@
-import { afterEach, expect, it } from "bun:test";
-import { Editor } from "@oh-my-pi/pi-tui/components/editor";
-import { setKittyProtocolActive } from "@oh-my-pi/pi-tui/keys";
-import { defaultEditorTheme } from "./test-themes";
-
-afterEach(() => setKittyProtocolActive(false));
+import { expect, it } from "bun:test";
+import { createRoot } from "@oh-my-pi/pi-tui";
+import { Composer } from "../../coding-agent/src/ui/composer";
+import { key, sendKey } from "../../coding-agent/test/ui/composer/harness";
 
 it("restores the current line after Command+Backspace with Ctrl+Z", () => {
-	setKittyProtocolActive(true);
-	const editor = new Editor(defaultEditorTheme);
-	editor.setText("first line\nsecond line");
-	editor.handleInput("\x1b[127;9u"); // Command+Backspace
-	expect(editor.getText()).toBe("first line\n");
-	editor.handleInput("\x1a"); // Ctrl+Z
-	expect(editor.getText()).toBe("first line\nsecond line");
+	const { composer, dispose } = createRoot(dispose => ({ composer: new Composer(), dispose }));
+	try {
+		composer.setText("first line\nsecond line");
+		sendKey(composer.node, composer.field, key("\x1b[127;9u"));
+		expect(composer.text()).toBe("first line\n");
+		sendKey(composer.node, composer.field, key("\x1a"));
+		expect(composer.text()).toBe("first line\nsecond line");
+	} finally {
+		dispose();
+	}
 });

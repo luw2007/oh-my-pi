@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -14,69 +14,7 @@ import { buildSystemPrompt } from "@oh-my-pi/pi-coding-agent/system-prompt";
 import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
 import { cleanupTempHome } from "./helpers/temp-home-cleanup";
 
-const EMPTY_TREE = {
-	rootPath: "",
-	rendered: "",
-	truncated: false,
-	totalLines: 0,
-	agentsMdFiles: [],
-};
-
-async function expectPromptDateFromStartupTimezone(options: {
-	tempDir: string;
-	tempHomeDir: string;
-	timeZone: string;
-	now: string;
-	expectedDate: string;
-	rejectedDate: string;
-}): Promise<void> {
-	const scenarioPath = path.join(options.tempDir, "prompt-date-timezone.test.ts");
-	await Bun.write(
-		scenarioPath,
-		`import { setSystemTime } from "bun:test";
-import { renderDateCwdReminder } from ${JSON.stringify(
-			path.resolve(import.meta.dir, "../src/session/date-cwd-reminder.ts"),
-		)};
-import { formatLocalCalendarDate } from ${JSON.stringify(path.resolve(import.meta.dir, "../../tui/src/chrome/local-date.ts"))};
-
-setSystemTime(new Date(process.env.OMP_TEST_NOW!));
-try {
-	// The date/cwd reminder is built per request in the startup local timezone;
-	// the system prompt no longer embeds the date (#7404).
-	const reminder = renderDateCwdReminder(formatLocalCalendarDate(), "/cwd");
-	if (!reminder.includes(\`Today: \${process.env.OMP_EXPECTED_DATE}\`)) {
-		throw new Error(\`Reminder did not contain expected local date:\\n\${reminder}\`);
-	}
-	if (reminder.includes(\`Today: \${process.env.OMP_REJECTED_DATE}\`)) {
-		throw new Error(\`Reminder contained rejected UTC date:\\n\${reminder}\`);
-	}
-} finally {
-	setSystemTime();
-}
-`,
-	);
-	const child = Bun.spawn([process.execPath, scenarioPath], {
-		cwd: options.tempDir,
-		env: {
-			...process.env,
-			HOME: options.tempHomeDir,
-			TZ: options.timeZone,
-			OMP_TEST_NOW: options.now,
-			OMP_EXPECTED_DATE: options.expectedDate,
-			OMP_REJECTED_DATE: options.rejectedDate,
-		},
-		stdout: "pipe",
-		stderr: "pipe",
-	});
-	const [stdout, stderr, exitCode] = await Promise.all([
-		new Response(child.stdout).text(),
-		new Response(child.stderr).text(),
-		child.exited,
-	]);
-	expect(exitCode, `${stdout}\n${stderr}`).toBe(0);
-}
-
-describe("system prompt model identifier", () => {
+describe("system prompt workstation block", () => {
 	let tempDir = "";
 	let tempHomeDir = "";
 	let originalHome: string | undefined;
@@ -90,31 +28,68 @@ describe("system prompt model identifier", () => {
 
 	afterEach(cleanupTempHome(() => ({ tempDir, tempHomeDir, originalHome })));
 
-	it("keeps workstation facts without exposing a model identifier", async () => {
-		const { systemPrompt } = await buildSystemPrompt({
-			cwd: tempDir,
-			contextFiles: [],
-			skills: [],
-			rules: [],
-			toolNames: [],
-			workspaceTree: { ...EMPTY_TREE, rootPath: tempDir },
-		});
+	const render = async () =>
+		(
+			await buildSystemPrompt({
+				cwd: tempDir,
+				contextFiles: [],
+				skills: [],
+				rules: [],
+				toolNames: [],
+				workspaceTree: { rootPath: tempDir, rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
+			})
+		).systemPrompt.join("\n\n");
 
-		const workstation = systemPrompt.join("\n\n").match(/<workstation>[\s\S]*?<\/workstation>/)?.[0];
+	it("keeps workstation facts without exposing a model identifier", async () => {
+		const rendered = await render();
+		const workstation = rendered.match(/<workstation>[\s\S]*?<\/workstation>/)?.[0];
 		expect(workstation).toContain("OS:");
 		expect(workstation).toContain("Arch:");
-		expect(systemPrompt.join("\n\n")).not.toContain("Model:");
+		expect(rendered).not.toContain("Model:");
+	});
+
+	// Regression (#4141): Bun on macOS 15+ makes `os.version()` return "unknown"; the block must identify the
+	// host from platform + release instead.
+	it(`identifies the host even when os.version() returns "unknown"`, async () => {
+		spyOn(os, "version").mockReturnValue("unknown");
+		spyOn(os, "platform").mockReturnValue("darwin");
+		spyOn(os, "release").mockReturnValue("25.5.0");
+		try {
+			const rendered = await render();
+			expect(rendered).toContain("OS: darwin 25.5.0");
+			expect(rendered).not.toContain("unknown");
+		} finally {
+			vi.restoreAllMocks();
+		}
 	});
 
 	it("renders the first-turn reminder date from the startup local timezone rather than UTC", async () => {
-		await expectPromptDateFromStartupTimezone({
-			tempDir,
-			tempHomeDir,
-			timeZone: "America/Los_Angeles",
-			now: "2026-07-01T03:15:00Z",
-			expectedDate: "2026-06-30",
-			rejectedDate: "2026-07-01",
+		// The timezone is fixed at process start, so the scenario runs in a child process.
+		const scenarioPath = path.join(tempDir, "prompt-date-timezone.test.ts");
+		const source = (file: string) => JSON.stringify(path.resolve(import.meta.dir, "../src", file));
+		await Bun.write(
+			scenarioPath,
+			`import { setSystemTime } from "bun:test";
+import { renderDateCwdReminder } from ${source("session/date-cwd-reminder.ts")};
+import { formatLocalCalendarDate } from ${source("utils/local-date.ts")};
+setSystemTime(new Date("2026-07-01T03:15:00Z"));
+const reminder = renderDateCwdReminder(formatLocalCalendarDate(), "/cwd");
+setSystemTime();
+if (!reminder.includes("Today: 2026-06-30") || reminder.includes("Today: 2026-07-01")) throw new Error(reminder);
+`,
+		);
+		const child = Bun.spawn([process.execPath, scenarioPath], {
+			cwd: tempDir,
+			env: { ...process.env, HOME: tempHomeDir, TZ: "America/Los_Angeles" },
+			stdout: "pipe",
+			stderr: "pipe",
 		});
+		const [stdout, stderr, exitCode] = await Promise.all([
+			new Response(child.stdout).text(),
+			new Response(child.stderr).text(),
+			child.exited,
+		]);
+		expect(exitCode, `${stdout}\n${stderr}`).toBe(0);
 	});
 });
 
@@ -142,6 +117,7 @@ describe("model-independent session prompts", () => {
 			sessionManager: SessionManager.inMemory(),
 			settings: Settings.isolated({
 				"compaction.enabled": false,
+				"features.unexpectedStopDetection": "none",
 				"compaction.keepRecentTokens": 1,
 				"compaction.methodOrder": ["soft"],
 				inlineToolDescriptors: "off",
@@ -198,12 +174,15 @@ describe("model-independent session prompts", () => {
     api: openai-completions
     models:
       - id: active-a
+        reasoning: false
       - id: active-b
+        reasoning: false
         compactionModel: smoke/compact-c
       - id: compact-c
+        reasoning: false
 `,
 			);
-			const registry = new ModelRegistry(authStorage, modelsPath);
+			const registry = new ModelRegistry(authStorage, modelsPath, { settings: Settings.isolated() });
 			const modelA = registry.find("smoke", "active-a")!;
 			const modelB = registry.find("smoke", "active-b")!;
 			const session = await createSession(registry, modelA);
@@ -236,7 +215,7 @@ describe("model-independent session prompts", () => {
 	});
 
 	it("updates delegation policy on a model switch to match a fresh session for that model", async () => {
-		const registry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"));
+		const registry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"), { settings: Settings.isolated() });
 		const models = registry.getAll();
 		const gated = models.find(model => resolveDelegationBias(model) === "gated")!;
 		const restrained = models.find(model => resolveDelegationBias(model) === "restrained")!;

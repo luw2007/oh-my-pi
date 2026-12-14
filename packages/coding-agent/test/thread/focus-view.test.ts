@@ -3,63 +3,53 @@
  * real focus controller, composer submit path, and status line drive the main
  * thread's `RemoteAgentSession` mirror of a real worker-homed `AgentSession`.
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { stripVTControlCharacters } from "node:util";
-import { type AgentMessage, type AgentTool, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { StatusLineComponent } from "@oh-my-pi/pi-tui/status-line";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
-import type { TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
+import { type AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import type { TodoPhase } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
-import { IrcBus } from "../../src/irc/bus";
-import { EventController } from "../../src/modes/controllers/event-controller";
 import { InputController } from "../../src/modes/controllers/input-controller";
 import { SessionFocusController } from "../../src/modes/controllers/session-focus-controller";
-import { statusLineHost } from "../../src/modes/status-line-host";
+import { SessionStatusLine } from "../../src/modes/interactive/status-line";
 import type { InteractiveModeContext } from "../../src/modes/types";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
 import { AgentRegistry } from "../../src/registry/agent-registry";
-import type { AgentSession } from "../../src/session/agent-session";
 import type { AgentSessionEvent } from "../../src/session/agent-session-events";
 import type { AgentViewSession } from "../../src/session/agent-session-handle";
 import { AuthStorage } from "../../src/session/auth-storage";
 import type { RestoredQueuedMessage } from "../../src/session/agent-session-types";
 import type { SessionEntriesDelta, SessionRestorableQueue } from "../../src/thread/session-mirror";
-import { RemoteAgentSession } from "../../src/thread/remote-agent-session";
+import type { RemoteAgentSession } from "../../src/thread/remote-agent-session";
 import type { ThreadService } from "../../src/thread/services";
 import { agentsThreadService } from "../../src/thread/services/agents";
 import { authService } from "../../src/thread/services/auth";
 import { identityThreadService } from "../../src/thread/services/identity";
 import { SubagentWorker } from "../../src/thread/subagent-worker";
-import { cfgTasksTodoClearDelay, cfgToolsApprovalMode } from "../../src/tools/settings";
+import { cfgTasksTodoClearDelay } from "../../src/tools/settings";
 import { TODO_HUD_STATE_CUSTOM_TYPE } from "../../src/tools/todo";
-import * as runStatus from "../../src/utils/run-status";
+import { Composer } from "../../src/ui/composer/composer";
+import { statusSegs } from "../../src/ui/status/status-line";
 import type { FocusProbe, FocusProbeGlobals } from "../fixtures/focus-view-worker";
-import { createInteractiveModeContext } from "../helpers/interactive-mode-context";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "../helpers/settings-test-state";
+import { mirrorOf as mirrorOfSession, useAgentGlobals, waitFor } from "../helpers/t-coding-agen-34";
+import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 
-const cleanups: Array<() => unknown> = [];
+const restoreTheme = currentTheme();
+afterAll(() => setCurrentTheme(restoreTheme));
+
+const cleanups = useAgentGlobals();
 let settingsState: SettingsTestState | undefined;
 
 beforeEach(async () => {
 	settingsState = beginSettingsTest();
 	await Settings.init({ inMemory: true });
-	await initTheme();
-	AgentRegistry.resetGlobalForTests();
-	AgentLifecycleManager.resetGlobalForTests();
-	IrcBus.resetGlobalForTests();
 });
 
-afterEach(async () => {
-	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
-	AgentLifecycleManager.resetGlobalForTests();
-	AgentRegistry.resetGlobalForTests();
-	IrcBus.resetGlobalForTests();
+afterEach(() => {
 	restoreSettingsTestState(settingsState);
 	settingsState = undefined;
 });
@@ -94,23 +84,8 @@ async function startWorker(): Promise<FocusProbe> {
 	return probe.promise;
 }
 
-/**
- * Wait for a condition fed by another thread (mirror patches, worker-side
- * state). No in-process clock reaches a real worker; this waits on the
- * condition itself, never a guessed duration.
- */
-async function waitFor(check: () => boolean | Promise<boolean>, timeoutMs = 10_000): Promise<void> {
-	const deadline = Date.now() + timeoutMs;
-	while (!(await check())) {
-		if (Date.now() > deadline) throw new Error("condition not met in time");
-		await Bun.sleep(10);
-	}
-}
-
 function mirrorOf(id: string): RemoteAgentSession {
-	const session = AgentRegistry.global().get(id)?.session;
-	if (!(session instanceof RemoteAgentSession)) throw new Error(`expected a worker session mirror for ${id}`);
-	return session;
+	return mirrorOfSession(AgentRegistry.global().get(id)?.session);
 }
 
 function textOf(message: AgentMessage | null | undefined): string {
@@ -163,16 +138,29 @@ function focusHarness(): FocusHarness {
 				events.push(event);
 			},
 			resetTranscriptAnchors() {},
+			watchRequests() {},
+			restorePendingReply() {},
 			restorePendingToolResults() {},
 			runSerialized: (run: () => Promise<void>) => run(),
 			markViewIdle() {},
+			retargetView() {},
+			compactionWorkingSpec: () => undefined,
+			clearStaleAutoCompactionSpec() {},
+			watchCompactionRows() {},
 		},
 		statusLine: {
 			setSession: (session: AgentViewSession) => {
 				statusSessions.push(session);
 			},
-			invalidate() {},
+			refresh() {},
 		},
+		hud: {
+			status: { background: { inView: { set() {} } } },
+			jobs: { inView: { set() {} } },
+			tangents: { viewed: { set() {} } },
+		},
+		clearWorking: () => false,
+		parkView() {},
 		clearTransientSessionUi() {},
 		renderInitialMessages: async () => {
 			const view = focus.controller?.target;
@@ -190,7 +178,6 @@ function focusHarness(): FocusHarness {
 		updatePendingMessagesDisplay() {},
 		updateEditorBorderColor() {},
 		syncIdleMaintenanceView() {},
-		ui: { requestRender() {}, requestComponentRender() {} },
 		showStatus() {},
 		collabGuest: undefined,
 	} as unknown as InteractiveModeContext;
@@ -202,29 +189,12 @@ function focusHarness(): FocusHarness {
 
 /** The composer's submit path with `view` focused, as `InputController` dispatches it. */
 function composerFor(view: AgentViewSession, focusedAgentId: string) {
-	let editorText = "";
 	const showError = vi.fn();
-	const editor = {
-		setText(text: string) {
-			editorText = text;
-		},
-		getText: () => editorText,
-		setCollapsedText(text: string) {
-			editorText = text;
-		},
-		composerChips: () => [],
-		addToHistory: vi.fn(),
-		imageLinks: undefined as (string | undefined)[] | undefined,
-		pendingImages: [] as ImageContent[],
-		pendingImageLinks: [] as (string | undefined)[],
-		clearDraft() {
-			editorText = "";
-		},
-		onSubmit: undefined as ((text: string) => Promise<void>) | undefined,
-	};
+	const editor = new Composer();
 	const ctx = {
-		editor,
-		ui: { requestRender() {} },
+		composer: editor,
+		settings: Settings.isolated(),
+		isGuidedGoalInterviewActive: () => false,
 		session: { isStreaming: false, isCompacting: false, extensionRunner: undefined, queuedMessageCount: 0 },
 		viewSession: view,
 		focusedAgentId,
@@ -240,7 +210,8 @@ function composerFor(view: AgentViewSession, focusedAgentId: string) {
 		showError,
 		async submit(text: string): Promise<void> {
 			editor.setText(text);
-			await editor.onSubmit?.(text);
+			editor.submit();
+			await controller.waitForSubmissionDispatches();
 		},
 	};
 }
@@ -300,9 +271,9 @@ describe("focused view of a worker-homed agent session", () => {
 		const remote = mirrorOf("W1");
 		const applyView = remote.applyView.bind(remote);
 		const snapshots: Array<SessionEntriesDelta | undefined> = [];
-		const onView = vi.spyOn(remote, "applyView").mockImplementation((state, entries) => {
+		const onView = vi.spyOn(remote, "applyView").mockImplementation((state, entries, tokenRate) => {
 			snapshots.push(entries);
-			applyView(state, entries);
+			applyView(state, entries, tokenRate);
 		});
 		cleanups.push(() => onView.mockRestore());
 		const view = focusHarness();
@@ -334,16 +305,19 @@ describe("focused view of a worker-homed agent session", () => {
 		remote.setThinkingLevel(ThinkingLevel.Low);
 		await waitFor(() => remote.state.thinkingLevel === ThinkingLevel.Low);
 
-		const statusLine = new StatusLineComponent(remote, statusLineHost);
+		const statusLine = new SessionStatusLine(remote);
 		cleanups.push(() => statusLine.dispose());
-		statusLine.updateSettings({
+		statusLine.previewSettings({
 			preset: "custom",
 			leftSegments: ["model"],
 			rightSegments: [],
 			separator: "none",
 			transparent: true,
 		});
-		const render = (): string => stripVTControlCharacters(statusLine.getTopBorder(160).content);
+		const render = (): string =>
+			statusSegs(statusLine.settings(), statusLine.facts())
+				.flatMap(seg => seg.spans.map(span => span.t))
+				.join("");
 		const before = render();
 		expect(before).toContain("Sonnet");
 		const selectors = remote.getAvailableEffortSelectors();
@@ -354,8 +328,47 @@ describe("focused view of a worker-homed agent session", () => {
 		await waitFor(async () => (await probe.report("W1")).configuredThinkingLevel === next);
 		await waitFor(() => remote.state.thinkingLevel === next);
 		expect(view.events.some(event => event.type === "thinking_level_changed")).toBe(true);
-		statusLine.invalidate();
 		expect(render()).not.toBe(before);
+	});
+
+	it("mirrors the worker's live request trace without a focused view, and routes its restart home", async () => {
+		const probe = await startWorker();
+		await probe.open("W1", await mainRegistry(), {});
+		const remote = mirrorOf("W1");
+
+		await probe.beginRequest("W1");
+		await waitFor(() => remote.requests.live?.frames === 1);
+		expect(remote.requests.live?.provider).toBe("anthropic");
+		expect(remote.requests.last?.id).toBe(remote.requests.live?.id);
+
+		// F5 on the mirror asks the worker to fail the attempt, instead of failing a local one twice.
+		expect(remote.requests.live?.restart()).toBe(true);
+		await waitFor(() => remote.requests.live?.restarting === true);
+		expect(await probe.restarting("W1")).toBe(true);
+
+		await probe.endRequest("W1");
+		await waitFor(() => remote.requests.live === undefined);
+		expect(remote.requests.last?.endedAt).toBeDefined();
+	});
+
+	it("mirrors the worker's raw SSE capture into the viewer's source only while subscribed", async () => {
+		const probe = await startWorker();
+		await probe.open("W1", await mainRegistry(), {});
+		const remote = mirrorOf("W1");
+		const view = focusHarness();
+		await view.controller.focusAgent("W1");
+
+		// Nothing crosses while nothing reads the capture.
+		await probe.recordRawSse("W1", '{"n":1}');
+		expect(remote.rawSseDebugBuffer.snapshot().records).toEqual([]);
+
+		// Subscribing starts the watch and replays what the home already holds.
+		const unsubscribe = remote.rawSseDebugBuffer.subscribe(() => {});
+		await waitFor(() => remote.rawSseDebugBuffer.snapshot().records.length === 1);
+		await probe.recordRawSse("W1", '{"n":2}');
+		await waitFor(() => remote.rawSseDebugBuffer.snapshot().records.length === 2);
+		expect(remote.rawSseDebugBuffer.toRawText()).toContain('data: {"n":2}');
+		unsubscribe();
 	});
 
 	it("persists todo HUD writes into the worker session and serves the child's settings on main", async () => {
@@ -490,50 +503,5 @@ describe("queued messages of a focused worker-homed session", () => {
 		await probe.release();
 		await running;
 		expect((await probe.report("W1")).userTexts).toEqual(["[hold] working"]);
-	});
-});
-
-describe("run status of a focused worker-homed session", () => {
-	function toolStart(toolCallId: string, args: Record<string, unknown>): AgentSessionEvent {
-		return { type: "tool_execution_start", toolCallId, toolName: "bash", args } as unknown as AgentSessionEvent;
-	}
-
-	it("reads approval prompts from the child's settings and the approvals its runner holds", async () => {
-		const probe = await startWorker();
-		await probe.open("W1", await mainRegistry(), { "tools.approvalMode": "always-ask" });
-		const remote = mirrorOf("W1");
-		cleanups.push(remote.subscribe(() => {}));
-		await waitFor(() => cfgToolsApprovalMode.get(remote.settings) === "always-ask");
-		// No main ancestor holds the child's tools here; serve an exec-tier tool for the lookup.
-		const bash = { name: "bash", label: "Bash" } as unknown as AgentTool;
-		const getTool = vi.spyOn(remote, "getToolByName").mockReturnValue(bash);
-		const report = vi.spyOn(runStatus, "setRunStatus").mockImplementation(() => {});
-		cleanups.push(
-			() => getTool.mockRestore(),
-			() => report.mockRestore(),
-		);
-		const controller = new EventController(
-			createInteractiveModeContext({ viewSession: remote as unknown as AgentSession }),
-		);
-
-		// Main runs yolo; the child asks before exec-tier calls.
-		await controller.handleEvent({ type: "agent_start" } as AgentSessionEvent);
-		await controller.handleEvent(toolStart("bash-1", { command: "make" }));
-		expect(report).toHaveBeenLastCalledWith(expect.objectContaining({ state: "blocked", kind: "permission" }));
-
-		// The user approved bash for the rest of the child's session: the child's wrapper no longer asks.
-		await probe.grantSessionApproval("W1", "bash\0exec");
-		await probe.prompt("W1", "carry on");
-		await waitFor(() => remote.hasSessionApproval("bash\0exec"));
-		report.mockClear();
-		await controller.handleEvent(toolStart("bash-2", { command: "make" }));
-		expect(report).not.toHaveBeenCalledWith(expect.objectContaining({ state: "blocked" }));
-
-		// The child's conversation tier of `always-ask-cached` grants is served from the mirror too.
-		const grant = "read\0/tmp/focus-view-grant";
-		expect(remote.getApprovalGrants().present([grant]).has(grant)).toBe(false);
-		await probe.recordSessionGrant("W1", grant);
-		await probe.prompt("W1", "once more");
-		await waitFor(() => remote.getApprovalGrants().present([grant]).has(grant));
 	});
 });
